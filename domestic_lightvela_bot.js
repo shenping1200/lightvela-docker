@@ -77,6 +77,13 @@ const fs = require('fs');
 const path = require('path');
 const { normalizeProxy, connectTunnel, makeHttpsAgent, resetHttpsAgent } = require('./lv-proxy');
 
+// ★ 2026-12-12：官网验码接口新增风控准备参数（抓包实测，网页端现在带这两个查询参数，
+//   不带就返回 503 rce_verification_incomplete）。参数可用环境变量覆盖，默认照网页端实测值。
+//   可用 LIGHTVELA_RCE_PREPARE_RESULT / LIGHTVELA_RCE_PREPARE_MS 调整。
+const SMS_VERIFY_PATH = '/auth/sms/verify'
+  + '?rce_prepare_result=' + encodeURIComponent(process.env.LIGHTVELA_RCE_PREPARE_RESULT || 'sdk_load_timeout')
+  + '&rce_prepare_ms=' + encodeURIComponent(process.env.LIGHTVELA_RCE_PREPARE_MS || '15000');
+
 // ===================== 设主模型脚本(hermes 官方模型配置, gzip+base64, 通用) =====================
 // 前端【设定主模型】实际 = 向实例 POST /v1/instances/<id>/debug/exec，命令里解压执行此脚本，
 // 并传 payload(JSON base64) 决定动作。脚本为官方通用版，纯代码只换 payload(sys.argv[1])。
@@ -87,6 +94,7 @@ const HERMES_MODEL_CFG_SCRIPT_B64 = "H4sIAAAAAAAACu19a3Mcx5Hgd/yKVuuDZqjBCKQo2kZ
 const CFG = {
   bearer:        process.env.LIGHTVELA_BEARER || '',
   cookie:        process.env.LIGHTVELA_COOKIE || '',
+  lcSession:     '',   // ★ 2026-12-01：登录验码时从Set-Cookie抓的lc_session，随凭证落盘/上传，供日后不接码换令牌
   instanceId:    process.env.LIGHTVELA_INSTANCE_ID || '',
   botId:         process.env.LIGHTVELA_BOT_ID || '',
   region:        process.env.LIGHTVELA_REGION || 'ap-shanghai',
@@ -122,6 +130,8 @@ function _seedHash(str) {
 }
 
 const _UA_POOL = [
+  // ★ 2026-12-12：与网页端实测一致（Chrome 155，sec-ch-ua 格式为 "Not(A:Brand"）。放首位优先选中。
+  { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36', ch: '"Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24"', plat: '"Windows"', mob: '?0' },
   { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', ch: '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"', plat: '"Windows"', mob: '?0' },
   { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36', ch: '"Google Chrome";v="130", "Chromium";v="130", "Not_A Brand";v="99"', plat: '"Windows"', mob: '?0' },
   { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36', ch: '"Google Chrome";v="129", "Chromium";v="129", "Not_A Brand";v="24"', plat: '"Windows"', mob: '?0' },
@@ -142,11 +152,13 @@ const _LANG_POOL = [
   'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
 ];
 
+// ★ 2026-12-12：官网改用无 www 域名（抓包实证：网页端 Referer=https://lightvela.com/，
+//   Origin 不带 www）。旧池子全是 www.lightvela.com，Origin/Referer 对不上 → 风控判验证失败。
 const _REF_POOL = [
-  'https://www.lightvela.com/',
-  'https://www.lightvela.com/console',
-  'https://www.lightvela.com/dashboard',
-  'https://www.lightvela.com/chat',
+  'https://lightvela.com/',
+  'https://lightvela.com/console',
+  'https://lightvela.com/dashboard',
+  'https://lightvela.com/chat',
 ];
 
 function setFingerprint(seedStr) {
@@ -160,7 +172,8 @@ function setFingerprint(seedStr) {
     'sec-ch-ua-mobile': u.mob,
     'sec-ch-ua-platform': u.plat,
     'Accept-Language': lang,
-    'Origin': 'https://www.lightvela.com',
+    // ★ 2026-12-12：网页端 POST 请求实际不带 Origin 头（只有 CORS 预检 OPTIONS 才带），
+    //   这里不再伪造 Origin，避免风控识别出异常来源。Referer 用无 www 域名。
     'Referer': ref,
   };
   return CFG.fp;
@@ -987,6 +1000,129 @@ const SMS_JCSMS = {
   },
 };
 
+// ===================== 国内版：他信接码（与豪猪/飞狐/鲁班/疾驰/新四方并存，按 LIGHTVELA_SMS_PROVIDER 切换）=====================
+// 他信 API：http://api.my531.com（GET + 查询参数，返回 `1|...` 纯文本）
+//   Login：/Login/?username=&password=       -> 1|token|余额|分成
+//   Balance：/Balance/?token=                -> 1|余额|分成
+//   取号：/GetPhone/?token=&id=<项目ID>       -> 1|手机号  （★ id 只认纯项目ID，填完整对接码会报「项目id错误」）
+//   取码：/GetMsg/?token=&id=&phone=          -> 1|【腾讯云】587454 腾讯云注册短信验证码...（从短信正文抠码）
+//   拉黑：/Addblack/?token=&id=&phone=        -> 收到过短信的号系统自动屏蔽，手动拉黑可能返回「加黑失败」属正常
+// ★ 代理：默认走 socks（跟本机程序代理一致），直连兜底。GATE 发码仍走官网 httpsReq 的出口代理池，互不干扰。
+const SMS_TAXIN = {
+  apiBase: (process.env.LIGHTVELA_TAXIN_API_BASE || 'http://api.my531.com').replace(/\/+$/, ''),
+  token: (process.env.LIGHTVELA_TAXIN_TOKEN || '').trim(),
+  projectId: (process.env.LIGHTVELA_TAXIN_PROJECT_ID || '').trim(),
+  apiUser: (process.env.LIGHTVELA_TAXIN_USER || '').trim(),
+  apiPass: (process.env.LIGHTVELA_TAXIN_PASS || '').trim(),
+  _useTunnel: false,  // ★ 2026-11-24：默认走原生 fetch 直连（本机 TUN 自动接管，实测 0.6s）；
+                      //   新建 socks 隧道实测 ~28s/次（慢 45 倍），仅在 fetch 直连失败时兜底。
+  async login() {
+    // 有 token 直接用（面板已配）；没 token 但配了账号密码则 Login 换一个
+    if (this.token) return this.token;
+    if (this.apiUser && this.apiPass) {
+      const raw = await this._call('/Login/', { username: this.apiUser, password: this.apiPass }, true);
+      const p = String(raw || '').split('|');
+      if (p[0] === '1' && p[1]) { this.token = p[1]; return this.token; }
+      throw new Error('他信登录失败: ' + String(raw).slice(0, 120));
+    }
+    throw new Error('他信未配置（缺少 token 或 账号密码）');
+  },
+  // 经 socks 隧道发 HTTP GET；隧道失败自动回退直连（本机 TUN 环境下两者都通，生产干净环境靠 socks 保底）
+  _callTunnel(pathStr) {
+    return new Promise((resolve, reject) => {
+      let proxy = null;
+      try { proxy = normalizeProxy(process.env.LIGHTVELA_EGRESS_PROXY ? JSON.parse(process.env.LIGHTVELA_EGRESS_PROXY) : null); }
+      catch (e) {}
+      if (!proxy) proxy = normalizeProxy({ type: 'socks5', host: 'a.rr2.kdns.fr', port: 10800, username: '6582443', password: '6582443' });
+      connectTunnel({ proxy, targetHost: 'api.my531.com', targetPort: 80 }).then((sock) => {
+        let buf = '', done = false;
+        const finish = () => {
+          if (done) return; done = true;
+          try { sock.destroy(); } catch (e) {}
+          const sep = buf.indexOf('\r\n\r\n');
+          resolve((sep >= 0 ? buf.slice(sep + 4) : buf).trim());
+        };
+        sock.on('data', d => { buf += d.toString('utf8'); });
+        sock.on('end', finish);
+        sock.on('error', e => { if (!done) { done = true; reject(e); } });
+        sock.write(`GET ${pathStr} HTTP/1.1\r\nHost: api.my531.com\r\nConnection: close\r\nUser-Agent: Mozilla/5.0\r\n\r\n`);
+        setTimeout(finish, 25000);
+      }).catch(reject);
+    });
+  },
+  // ★ 2026-11-24：主路径改成原生 fetch 直连——与其它五套接码平台完全一致（本机 TUN 自动接管代理）。
+  //   实测：fetch 直连 ~0.6s，新建 socks 隧道 ~28s（慢 45 倍），这是之前他信跑批奇慢的根因。
+  async _callDirect(pathStr) {
+    const r = await fetch('http://api.my531.com' + pathStr, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    return (await r.text()).trim();
+  },
+  async _call(pathStr, params = {}, forceTunnel = false) {
+    const q = Object.entries(params).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
+    const p = pathStr + (q ? '?' + q : '');
+    let last = '';
+    // ★ 主路径：原生 fetch 直连（快，2 次重试）
+    if (!forceTunnel) {
+      for (let i = 0; i < 2; i++) {
+        try { last = await this._callDirect(p); if (last) return last; } catch (e) {}
+        await sleep(300);
+      }
+    }
+    // 兜底：仅当直连失败才新建 socks 隧道（慢，但保底；正常情况这里永远不触发）
+    for (let i = 0; i < 2; i++) {
+      try { last = await this._callTunnel(p); if (last) return last; } catch (e) {}
+      await sleep(500);
+    }
+    return last;
+  },
+  async rentNumber(maxTry) {
+    const token = await this.login();
+    if (!this.projectId) throw new Error('他信未配置项目 ID（project_id，纯数字）');
+    const tries = Math.max(1, parseInt(maxTry || process.env.LIGHTVELA_TAXIN_RENT_TRY || '10', 10));
+    let lastRaw = '';
+    for (let i = 0; i < tries; i++) {
+      const raw = await this._call('/GetPhone/', { token, id: this.projectId });
+      lastRaw = raw;
+      const p = String(raw || '').split('|');
+      if (p[0] === '1' && /^1\d{10}$/.test((p[1] || '').trim())) return normalizeMainlandPhone(p[1].trim());
+      console.log('  [他信] 取号失败(' + (i + 1) + '/' + tries + '): ' + String(raw).slice(0, 100));
+      await sleep(1200);
+    }
+    throw new Error('他信取号失败（' + tries + ' 次）: ' + String(lastRaw).slice(0, 120));
+  },
+  async getCode(phone, { timeoutMs = 180000, intervalMs = 15000 } = {}) {
+    const token = await this.login();
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const raw = await this._call('/GetMsg/', { token, id: this.projectId, phone, dev: 'taxin888' });
+      const p = String(raw || '').split('|');
+      if (p[0] === '1') {
+        const msg = p.slice(1).join('|');
+        let m = msg.match(/验证码(?:是|为|[:：]|\s)*(\d{4,8})/);
+        if (!m) m = msg.match(/(?:^|\D)(\d{5,8})(?:\D|$)/);
+        if (m) return m[1];
+      }
+      await sleep(Math.max(5000, Number(intervalMs) || 5000));
+    }
+    throw new Error('他信取码超时（' + (timeoutMs / 1000) + 's 内无验证码）');
+  },
+  async release(phone) {
+    try { await this._call('/Cancel/', { token: this.token, id: this.projectId, phone }); }
+    catch (e) { /* 释放失败不影响主流程 */ }
+  },
+  async blacklist(phone) {
+    // 收到过短信的号系统自动屏蔽；手动拉黑失败属正常，不抛错
+    try { await this._call('/Addblack/', { token: this.token, id: this.projectId, phone }); }
+    catch (e) {}
+  },
+  async balance() {
+    const token = await this.login();
+    const raw = await this._call('/Balance/', { token });
+    const p = String(raw || '').split('|');
+    if (p[0] === '1') return p[1];
+    throw new Error('他信查余额失败: ' + String(raw).slice(0, 120));
+  },
+};
+
 // >>> NEWSIFANG_BEGIN
 // ===== 新四方接码平台（固定号池，无取号接口；2026-11-19 新增）=====
 // 接入约定与豪猪/飞狐/鲁班/疾驰一致：rentNumber / getCode / release / blacklist / balance。
@@ -1035,21 +1171,32 @@ function sfNormPhone(p) {
 }
 
 // 解析粘贴的号码清单 -> [{com, phone}]。com 保留号商原始标签（COM1/1/…）。
+// 智能识别：不依赖分隔符，全篇顺序扫描，遇到 COMxx 记住口子，遇到 11 位手机号就配对。
+// 兼容 "COM3,19240551664" / "COM127 1924..." / "COM3====1924..." / 制表符 / 中文逗号 /
+// 一行多个号 / 纯手机号无 COM 等所有粘法。
 function sfParseNumbers(raw) {
   const text = String(raw == null ? '' : raw)
     .replace(/\\r/g, '\n').replace(/\\n/g, '\n').replace(/\\/g, '\n');
   const out = [];
   const seen = Object.create(null);
-  for (const line0 of text.split(/[\n;；]+/)) {
-    const line = line0.trim();
-    if (!line) continue;
-    // 匹配 "COM1 16544044290" / "COM1:165..." / "1 165..." / "165..."
-    const m = line.match(/^(?:COM\s*(\d+)\s*[:：\s]*)?(\d{11})\b/i);
-    if (!m) continue;
+  let pendingCom = '';
+  const re = /COM\s*(\d+)|(\d{11})/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[1] !== undefined) {            // 抓到 COM 口子，先记着，等下一个号
+      pendingCom = String(parseInt(m[1], 10));
+      continue;
+    }
     const phone = m[2];
-    if (seen[phone]) continue;
+    // 前后紧邻还有数字 => 是从长数字串里截出来的，丢掉
+    const before = text.charAt(m.index - 1);
+    const after = text.charAt(m.index + phone.length);
+    if (/[0-9]/.test(before) || /[0-9]/.test(after)) continue;
+    if (phone.charAt(0) !== '1') continue;   // 手机号必以 1 开头
+    if (seen[phone]) continue;               // 同号只留第一次
     seen[phone] = 1;
-    out.push({ com: m[1] ? String(parseInt(m[1], 10)) : '', phone: phone });
+    out.push({ com: pendingCom, phone: phone });
+    pendingCom = '';                          // 一个 COM 只配一个号
   }
   return out;
 }
@@ -1564,12 +1711,13 @@ function sfAllPhonesExhausted(cursor, numbersLen) { return cursor >= numbersLen;
 
 
 
-// ★ 平台选择器：LIGHTVELA_SMS_PROVIDER=haozhuma(默认) | feihu | lubansms | jcsms，选哪套哪套生效；四套实现并存、互不干扰
+// ★ 平台选择器：LIGHTVELA_SMS_PROVIDER=haozhuma(默认) | feihu | lubansms | jcsms | newsfang | taxin，选哪套哪套生效；各套实现并存、互不干扰
 const SMS_PROVIDER = (process.env.LIGHTVELA_SMS_PROVIDER || 'haozhuma').toLowerCase();
 const SMS = SMS_PROVIDER === 'newsfang' ? SMS_NEWSIFANG
           : SMS_PROVIDER === 'feihu' ? SMS_FEIHU
           : SMS_PROVIDER === 'lubansms' ? SMS_LUBAN
           : SMS_PROVIDER === 'jcsms' ? SMS_JCSMS
+          : SMS_PROVIDER === 'taxin' ? SMS_TAXIN
           : SMS_HAOZHUMA;
 
 // ★ 2026-11-09：号码弃用处理，两类号严格分开（老大定）：
@@ -2169,7 +2317,7 @@ async function domesticLogin(acc, idx) {
             });
           },
           verify: async function (c) {
-            const r = await httpsReq('POST', '/auth/sms/verify', { body: { phone: phone, code: c } });
+            const r = await httpsReq('POST', SMS_VERIFY_PATH, { body: { phone: phone, code: c } });
             const t = r && r.json && r.json.session && r.json.session.sessionToken;
             if (t) { v = r; token = t; return true; }
             return false;
@@ -2246,7 +2394,7 @@ async function domesticLogin(acc, idx) {
       //   规则：一个手机号一个账号；一个身份可认证多个账号。
       const vr = await verifyWithRetry({
         phone: phone, code: code, label: (acc && (acc.name || acc.idCard)) || '',
-        request: (body) => httpsReq('POST', '/auth/sms/verify', { body: body }),
+        request: (body) => httpsReq('POST', SMS_VERIFY_PATH, { body: body }),
         checkCred: () => (typeof readDomesticToken === 'function' ? readDomesticToken(acc && acc.name, acc && acc.idCard, phone) : null),
         sleep: (ms) => new Promise(r => setTimeout(r, ms)),
         now: () => Date.now(),
@@ -2279,6 +2427,7 @@ async function domesticLogin(acc, idx) {
       try {
         const earlyCred = {
           name: acc.name, idCard: acc.idCard, phone, uid, bearer: token,
+          lc_session: CFG.lcSession || '',   // ★ 2026-12-01：随令牌一起存会话凭证（供日后不接码换令牌）
           instanceId: null, deployOk: false, deployAttempts: 0,
           stage: 'login_only', savedAt: new Date().toISOString(),
         };
@@ -2292,6 +2441,7 @@ async function domesticLogin(acc, idx) {
         console.log('DOMESTIC_CRED_JSON=' + JSON.stringify({
           name: earlyCred.name, idCard: earlyCred.idCard, phone: earlyCred.phone,
           uid: earlyCred.uid, bearer: earlyCred.bearer,
+          lc_session: earlyCred.lc_session || CFG.lcSession || '',
         }));
       } catch (e) { console.warn('  ⚠️ token 落盘失败（不影响继续）:', e.message); }
       // ★ 2026-11-09：实名加自动重试（实测：HTTP 500 重试就能过；shadow_pending 重发可能过）
@@ -2375,7 +2525,15 @@ function httpsReq(method, path, { bearer = CFG.bearer, cookie = CFG.cookie, body
       'Accept': 'application/json',
     }, (CFG.fp || {}), headers);   // ★ 指纹优先，调用方显式 headers 最高优先
     if (bearer) h['Authorization'] = 'Bearer ' + bearer;
-    if (cookie) h['Cookie'] = cookie;
+    // ★ 2026-12-12：登录会话串联。发码响应下发的 lc_session 必须回传给验码，
+    //   否则服务端风控认为发码和验码是两个会话 → rce_verification_incomplete。
+    //   合并调用方 cookie + lc_session，去重（不覆盖已有 lc_session）。
+    {
+      let ck = String(cookie || '');
+      const hasLc = /(?:^|;\s*)lc_session=/.test(ck);
+      if (CFG.lcSession && !hasLc) ck = (ck ? ck.replace(/;\s*$/, '') + '; ' : '') + 'lc_session=' + CFG.lcSession;
+      if (ck) h['Cookie'] = ck;
+    }
     if (data) { h['Content-Type'] = 'application/json'; h['Content-Length'] = Buffer.byteLength(data); }
     const req = https.request({ method, hostname: u.hostname, path: u.pathname + u.search, headers: h, agent: pickEgressAgent() }, (res) => {
       let chunks = [];
@@ -2383,6 +2541,15 @@ function httpsReq(method, path, { bearer = CFG.bearer, cookie = CFG.cookie, body
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
         let json = null; try { json = JSON.parse(text); } catch (e) {}
+        // ★ 2026-12-01：登录/验码响应若下发 lc_session，顺手记住（HttpOnly cookie 前端读不到，只能在响应头抓）
+        try {
+          const sc = res.headers['set-cookie'];
+          if (sc) {
+            const raw = Array.isArray(sc) ? sc.join('; ') : String(sc);
+            const m = raw.match(/(?:^|;\s*)lc_session=([A-Za-z0-9_\-]+)/);
+            if (m && m[1]) CFG.lcSession = m[1];
+          }
+        } catch (e) {}
         resolve({ status: res.statusCode, headers: res.headers, text, json });
       });
     });
@@ -3602,7 +3769,7 @@ async function main() {
   if (SMS_PROVIDER === 'newsfang') {
     console.log('[新四方] 固定号池：号商直供号码与接口地址，无取号 / 余额接口');
   } else {
-    try { console.log('[' + (SMS_PROVIDER === 'feihu' ? '飞狐' : SMS_PROVIDER === 'lubansms' ? '鲁班' : '豪猪') + '] 当前余额:', await SMS.balance(), '（余额不足会导致取号/接码失败，批量前请充值）'); }
+    try { console.log('[' + (SMS_PROVIDER === 'feihu' ? '飞狐' : SMS_PROVIDER === 'lubansms' ? '鲁班' : SMS_PROVIDER === 'jcsms' ? '疾驰' : SMS_PROVIDER === 'taxin' ? '他信' : SMS_PROVIDER === 'newsfang' ? '新四方' : '豪猪') + '] 当前余额:', await SMS.balance(), '（余额不足会导致取号/接码失败，批量前请充值）'); }
     catch (e) { console.warn('[豪猪] 查余额失败:', e.message); }
   }
 
@@ -3648,7 +3815,8 @@ async function main() {
       }
       // 凭证落盘（与国际版隔离），供 UI/后续复用
       // ★ 用「实际实名身份」realname 落盘：补救后可能是另一条排队身份，按它存才能保证续跑/去重正确
-      const cred = { name: realname.name, idCard: realname.idCard, phone, uid, bearer: CFG.bearer };
+      const cred = { name: realname.name, idCard: realname.idCard, phone, uid, bearer: CFG.bearer,
+                     lc_session: CFG.lcSession || '' };   // ★ 2026-12-01：随凭证落盘/上传，供日后不接码换令牌
       if (!reused) saveDomesticToken(cred);   // 复用且有凭证不重复追加；登录/补全都存盘
       console.log('DOMESTIC_CRED_JSON=' + JSON.stringify(cred));
       if (loginOnly) { results.push({ uid, phone, loginOk: true }); continue; }   // 模式①：只拿凭证
